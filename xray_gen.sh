@@ -2,7 +2,7 @@
 # Xray-core 配置生成与修改脚本 (Bash + jq)
 # 功能：
 # 1. 默认读取 /usr/local/etc/xray/config.json（与官方 Xray 安装路径一致，支持 -c/-o 指定），解析并展示当前入站/出站及 TLS 证书路径
-# 2. 支持只修改入站、只修改出站、只设置/修改入站 TLS 证书路径，保留原有 routing/dns/log 等配置
+# 2. 支持只修改入站、只修改出站、设置入站 TLS 证书路径、配置入站出站绑定（路由分流），保留原有其他 routing/dns/log 配置
 # 3. 支持入站：SOCKS5、HTTP、SOCKS5+HTTP、VLESS、Shadowsocks、Dokodemo-door
 # 4. 支持出站：直连 (freedom)、手动配置协议、从分享链接解析 (vless/vmess/trojan/ss/socks5/http)
 # 5. 支持脚本自更新 (-u/--update 或交互式菜单)，支持自定义更新地址与镜像源
@@ -363,6 +363,39 @@ get_qparam() {
 BASE_CONFIG_JSON=""
 INBOUNDS_JSON="[]"
 OUTBOUNDS_JSON="[]"
+ROUTING_JSON="null"
+
+JQ_ROUTING_DEFS='
+  def is_pure_inbound_bind:
+    (type == "object")
+    and ((.type // "field") == "field")
+    and ((.inboundTag | type) == "array")
+    and ((.inboundTag | length) > 0)
+    and ((.outboundTag | type) == "string")
+    and ((keys - ["type", "inboundTag", "outboundTag", "ruleTag"]) | length == 0);
+  def prune_empty_routing:
+    if . == null then null
+    elif ((.rules // []) | length == 0)
+         and ((.balancers // []) | length == 0)
+         and ((.domainStrategy // "AsIs") == "AsIs")
+         and ((keys - ["domainStrategy", "rules", "balancers"]) | length == 0) then
+      null
+    else . end;
+  def remove_inbound_bind($t):
+    if . == null then null
+    else
+      .rules = (
+        (.rules // [])
+        | map(
+            if is_pure_inbound_bind then
+              .inboundTag = (.inboundTag | map(select(. != $t)))
+              | select((.inboundTag | length) > 0)
+            else . end
+          )
+      )
+      | prune_empty_routing
+    end;
+'
 
 # 返回值: 0=加载成功, 1=文件不存在或为空文件, 2=无法读取或不是合法 JSON 对象
 load_existing_config() {
@@ -370,6 +403,7 @@ load_existing_config() {
   BASE_CONFIG_JSON=""
   INBOUNDS_JSON="[]"
   OUTBOUNDS_JSON="[]"
+  ROUTING_JSON="null"
 
   if [[ ! -f "$file" ]]; then
     return 1
@@ -388,6 +422,7 @@ load_existing_config() {
   BASE_CONFIG_JSON="$(cat "$file")"
   INBOUNDS_JSON="$(printf '%s' "$BASE_CONFIG_JSON" | jq '.inbounds // []')"
   OUTBOUNDS_JSON="$(printf '%s' "$BASE_CONFIG_JSON" | jq '.outbounds // []')"
+  ROUTING_JSON="$(printf '%s' "$BASE_CONFIG_JSON" | jq '.routing // null')"
   return 0
 }
 
@@ -406,7 +441,14 @@ show_inbounds_summary() {
     --arg d "$C_DIM" \
     --arg c "$C_CYAN" \
     --arg y "$C_YELLOW" \
-    --arg g "$C_GREEN" '
+    --arg g "$C_GREEN" \
+    --arg red "$C_RED" \
+    --argjson routing "$ROUTING_JSON" \
+    --argjson outbounds "$OUTBOUNDS_JSON" "${JQ_ROUTING_DEFS}"'
+    ([$outbounds[] | .tag // empty]) as $out_tags |
+    (if (($outbounds[0].tag // "") != "") then $outbounds[0].tag else "-" end) as $default_out |
+    ($routing.rules // []) as $rules |
+
     to_entries[] |
     (.key + 1) as $idx |
     .value as $v |
@@ -423,11 +465,27 @@ show_inbounds_summary() {
       else "" end
     ) as $extra |
     (
+      if (($v.tag // "") != "") then
+        ([$rules[] | select(is_pure_inbound_bind and any(.inboundTag[]; . == $v.tag)) | .outboundTag][0]) // ""
+      else "" end
+    ) as $bound_out |
+    (
+      if $bound_out != "" then
+        if any($out_tags[]; . == $bound_out) then
+          " \($g)-> \($b)\($bound_out)\($r)"
+        else
+          " \($red)-> \($bound_out) (出站不存在!)\($r)"
+        end
+      elif ($outbounds | length) > 0 then
+        " \($d)-> 默认(\($default_out))\($r)"
+      else "" end
+    ) as $route_info |
+    (
       if (($v.streamSettings.tlsSettings.certificates // []) | type == "array" and length > 0) then
         "\n      \($d)├─ TLS cert:\($r) \($v.streamSettings.tlsSettings.certificates[0].certificateFile // "-")\n      \($d)└─ TLS key: \($r) \($v.streamSettings.tlsSettings.certificates[0].keyFile // "-")"
       else "" end
     ) as $tls_info |
-    "  \($b)\($c)[\($idx)]\($r) \($d)tag=\($r)\($b)\($v.tag // "-")\($r) \($d)|\($r) \($y)\($v.protocol // "-")\($r) \($d)|\($r) \($v.listen // "0.0.0.0"):\($v.port // "-")\($stream)\($extra)\($tls_info)"
+    "  \($b)\($c)[\($idx)]\($r) \($d)tag=\($r)\($b)\($v.tag // "-")\($r) \($d)|\($r) \($y)\($v.protocol // "-")\($r) \($d)|\($r) \($v.listen // "0.0.0.0"):\($v.port // "-")\($stream)\($extra)\($route_info)\($tls_info)"
   ' >&2
 }
 
@@ -1477,8 +1535,13 @@ edit_existing_inbounds_interactive() {
       fi
       idx="$(ask "请输入要删除的入站序号 (1-${count})" "1")"
       if [[ "$idx" =~ ^[0-9]+$ ]] && (( idx >= 1 && idx <= count )); then
+        local del_tag=""
+        del_tag="$(printf '%s' "$INBOUNDS_JSON" | jq -r --argjson i $((idx - 1)) '.[$i].tag // ""')"
         INBOUNDS_JSON="$(printf '%s' "$INBOUNDS_JSON" | jq --argjson i $((idx - 1)) 'del(.[$i])')"
         echo "已删除第 ${idx} 条入站。" >&2
+        if [[ -n "$del_tag" ]]; then
+          cleanup_routing_for_deleted_tag "inbound" "$del_tag"
+        fi
       else
         echo "序号无效，未作修改。" >&2
       fi
@@ -1841,8 +1904,13 @@ edit_existing_outbounds_interactive() {
       fi
       idx="$(ask "请输入要删除的出站序号 (1-${count})" "1")"
       if [[ "$idx" =~ ^[0-9]+$ ]] && (( idx >= 1 && idx <= count )); then
+        local del_tag=""
+        del_tag="$(printf '%s' "$OUTBOUNDS_JSON" | jq -r --argjson i $((idx - 1)) '.[$i].tag // ""')"
         OUTBOUNDS_JSON="$(printf '%s' "$OUTBOUNDS_JSON" | jq --argjson i $((idx - 1)) 'del(.[$i])')"
         echo "已删除第 ${idx} 条出站。" >&2
+        if [[ -n "$del_tag" ]]; then
+          cleanup_routing_for_deleted_tag "outbound" "$del_tag"
+        fi
       else
         echo "序号无效，未作修改。" >&2
       fi
@@ -1860,6 +1928,209 @@ edit_existing_outbounds_interactive() {
     *)
       echo "无效操作。" >&2
       exit 1
+      ;;
+  esac
+}
+
+# ==================== 入站出站绑定（路由分流） ====================
+
+cleanup_routing_for_deleted_tag() {
+  local kind="$1"
+  local tag="$2"
+  [[ -z "$tag" || "$ROUTING_JSON" == "null" ]] && return 0
+
+  if [[ "$kind" == "inbound" ]]; then
+    local remain
+    remain="$(printf '%s' "$INBOUNDS_JSON" | jq --arg t "$tag" '[.[] | select(.tag == $t)] | length')"
+    (( remain > 0 )) && return 0
+    local updated
+    updated="$(printf '%s' "$ROUTING_JSON" | jq --arg t "$tag" "${JQ_ROUTING_DEFS}"'remove_inbound_bind($t)')"
+    if [[ "$updated" != "$ROUTING_JSON" ]]; then
+      ROUTING_JSON="$updated"
+      echo "提示：已同步清理已删除入站 (tag=${tag}) 的路由绑定。" >&2
+    fi
+  elif [[ "$kind" == "outbound" ]]; then
+    local remain
+    remain="$(printf '%s' "$OUTBOUNDS_JSON" | jq --arg t "$tag" '[.[] | select(.tag == $t)] | length')"
+    (( remain > 0 )) && return 0
+    local updated
+    updated="$(printf '%s' "$ROUTING_JSON" | jq --arg t "$tag" "${JQ_ROUTING_DEFS}"'
+      .rules = ((.rules // []) | map(select((is_pure_inbound_bind and .outboundTag == $t) | not)))
+      | prune_empty_routing
+    ')"
+    if [[ "$updated" != "$ROUTING_JSON" ]]; then
+      ROUTING_JSON="$updated"
+      echo "提示：已同步清理指向已删除出站 (tag=${tag}) 的入站绑定（对应入站将恢复走默认主出站）。" >&2
+    fi
+  fi
+}
+
+bind_inbound_to_outbound() {
+  local in_idx="$1"
+  local out_idx="$2"
+
+  local in_count out_count
+  in_count="$(printf '%s' "$INBOUNDS_JSON" | jq 'length')"
+  out_count="$(printf '%s' "$OUTBOUNDS_JSON" | jq 'length')"
+
+  if (( in_count == 0 )); then
+    echo "错误：当前配置中没有入站，无法绑定出站。" >&2
+    return 1
+  fi
+  if (( out_count == 0 )); then
+    echo "错误：当前配置中没有出站，无法进行绑定。" >&2
+    return 1
+  fi
+  if ! [[ "$in_idx" =~ ^[0-9]+$ ]] || (( in_idx < 1 || in_idx > in_count )); then
+    echo "错误：入站序号 ${in_idx} 无效（当前共 ${in_count} 条入站）。" >&2
+    return 1
+  fi
+  if ! [[ "$out_idx" =~ ^[0-9]+$ ]] || (( out_idx < 1 || out_idx > out_count )); then
+    echo "错误：出站序号 ${out_idx} 无效（当前共 ${out_count} 条出站）。" >&2
+    return 1
+  fi
+
+  local in_tag out_tag
+  in_tag="$(printf '%s' "$INBOUNDS_JSON" | jq -r --argjson i $((in_idx - 1)) '.[$i].tag // ""')"
+  out_tag="$(printf '%s' "$OUTBOUNDS_JSON" | jq -r --argjson i $((out_idx - 1)) '.[$i].tag // ""')"
+
+  if [[ -z "$in_tag" ]]; then
+    echo "错误：第 ${in_idx} 条入站缺少 tag 字段，无法配置路由绑定。" >&2
+    return 1
+  fi
+  if [[ -z "$out_tag" ]]; then
+    echo "错误：第 ${out_idx} 条出站缺少 tag 字段，无法配置路由绑定。" >&2
+    return 1
+  fi
+
+  local dup_in
+  dup_in="$(printf '%s' "$INBOUNDS_JSON" | jq --arg t "$in_tag" '[.[] | select(.tag == $t)] | length')"
+  if (( dup_in > 1 )); then
+    echo "提示：检测到 ${dup_in} 条入站共用了相同 tag=${in_tag}，该路由绑定将对它们同时生效。" >&2
+  fi
+
+  ROUTING_JSON="$(printf '%s' "$ROUTING_JSON" | jq \
+    --arg in_tag "$in_tag" \
+    --arg out_tag "$out_tag" "${JQ_ROUTING_DEFS}"'
+    (remove_inbound_bind($in_tag) // { domainStrategy: "AsIs", rules: [] })
+    | .domainStrategy = (.domainStrategy // "AsIs")
+    | .rules = ((.rules // []) + [{ type: "field", inboundTag: [$in_tag], outboundTag: $out_tag }])
+  ')"
+
+  echo "已将第 ${in_idx} 条入站 (tag=${in_tag}) 绑定到第 ${out_idx} 条出站 (tag=${out_tag})。" >&2
+}
+
+unbind_inbound_routing() {
+  local in_idx="$1"
+  local in_count
+  in_count="$(printf '%s' "$INBOUNDS_JSON" | jq 'length')"
+
+  if (( in_count == 0 )); then
+    echo "错误：当前配置中没有入站。" >&2
+    return 1
+  fi
+  if ! [[ "$in_idx" =~ ^[0-9]+$ ]] || (( in_idx < 1 || in_idx > in_count )); then
+    echo "错误：入站序号 ${in_idx} 无效（当前共 ${in_count} 条入站）。" >&2
+    return 1
+  fi
+
+  local in_tag
+  in_tag="$(printf '%s' "$INBOUNDS_JSON" | jq -r --argjson i $((in_idx - 1)) '.[$i].tag // ""')"
+  if [[ -z "$in_tag" ]]; then
+    echo "第 ${in_idx} 条入站未设置 tag，无需解绑。" >&2
+    return 0
+  fi
+
+  if [[ "$ROUTING_JSON" == "null" ]]; then
+    echo "第 ${in_idx} 条入站 (tag=${in_tag}) 当前未绑定特定出站（已走默认主出站），无需解绑。" >&2
+    return 0
+  fi
+
+  local updated
+  updated="$(printf '%s' "$ROUTING_JSON" | jq --arg in_tag "$in_tag" "${JQ_ROUTING_DEFS}"'remove_inbound_bind($in_tag)')"
+
+  if [[ "$updated" == "$ROUTING_JSON" ]]; then
+    echo "第 ${in_idx} 条入站 (tag=${in_tag}) 当前未绑定特定出站（已走默认主出站），无需解绑。" >&2
+    return 0
+  fi
+
+  ROUTING_JSON="$updated"
+  echo "已解除第 ${in_idx} 条入站 (tag=${in_tag}) 的出站绑定（恢复使用默认主出站）。" >&2
+}
+
+clear_all_inbound_bindings() {
+  if [[ "$ROUTING_JSON" == "null" ]]; then
+    echo "当前没有任何入站出站绑定规则。" >&2
+    return 0
+  fi
+
+  local updated
+  updated="$(printf '%s' "$ROUTING_JSON" | jq "${JQ_ROUTING_DEFS}"'
+    .rules = ((.rules // []) | map(select(is_pure_inbound_bind | not)))
+    | prune_empty_routing
+  ')"
+
+  if [[ "$updated" == "$ROUTING_JSON" ]]; then
+    echo "当前没有可清除的纯入站绑定规则。" >&2
+    return 0
+  fi
+
+  ROUTING_JSON="$updated"
+  echo "已清除全部入站出站绑定规则（其他手写路由规则已保留）。" >&2
+}
+
+edit_routing_bindings_interactive() {
+  local in_count out_count
+  in_count="$(printf '%s' "$INBOUNDS_JSON" | jq 'length')"
+  out_count="$(printf '%s' "$OUTBOUNDS_JSON" | jq 'length')"
+
+  if (( in_count == 0 || out_count == 0 )); then
+    echo "错误：需要至少 1 条入站和 1 条出站才能管理路由绑定。" >&2
+    return 1
+  fi
+
+  echo "" >&2
+  show_inbounds_summary "$INBOUNDS_JSON"
+  echo "" >&2
+  show_outbounds_summary "$OUTBOUNDS_JSON"
+  echo "" >&2
+  ui_section "入站出站绑定 (路由分流)"
+  ui_item "1" "绑定 / 修改入站使用的出站" "为指定序号入站指定固定出站" "$C_GREEN"
+  ui_item "2" "解除指定入站的出站绑定" "恢复该入站使用默认主出站" "$C_YELLOW"
+  ui_item "3" "清除全部入站绑定规则" "保留手写的其他 domain/ip 路由规则" "$C_RED"
+  ui_item "0" "返回" "" "$C_DIM"
+  echo "" >&2
+
+  local op=""
+  if ! op="$(ask "请选择操作 (0-3)" "1")"; then
+    return 0
+  fi
+
+  case "$op" in
+    1)
+      local in_idx out_idx
+      in_idx="$(ask "请选择要绑定的入站序号 (1-${in_count})" "1")"
+      out_idx="$(ask "请选择该入站要使用的出站序号 (1-${out_count})" "1")"
+      bind_inbound_to_outbound "$in_idx" "$out_idx"
+      ;;
+    2)
+      local in_idx
+      in_idx="$(ask "请选择要解除绑定的入站序号 (1-${in_count})" "1")"
+      unbind_inbound_routing "$in_idx"
+      ;;
+    3)
+      if ask_yes_no "确认清除全部入站出站绑定规则" "n"; then
+        clear_all_inbound_bindings
+      else
+        echo "已取消。" >&2
+      fi
+      ;;
+    0)
+      return 0
+      ;;
+    *)
+      echo "无效操作。" >&2
+      return 1
       ;;
   esac
 }
@@ -1942,16 +2213,22 @@ save_config() {
     final_json="$(printf '%s' "$BASE_CONFIG_JSON" | jq \
       --argjson inbounds "$INBOUNDS_JSON" \
       --argjson outbounds "$OUTBOUNDS_JSON" \
-      '.inbounds = $inbounds | .outbounds = $outbounds')"
+      --argjson routing "$ROUTING_JSON" '
+      .inbounds = $inbounds
+      | .outbounds = $outbounds
+      | (if $routing == null then del(.routing) else .routing = $routing end)
+    ')"
   else
     final_json="$(jq -n \
       --argjson inbounds "$INBOUNDS_JSON" \
-      --argjson outbounds "$OUTBOUNDS_JSON" '
+      --argjson outbounds "$OUTBOUNDS_JSON" \
+      --argjson routing "$ROUTING_JSON" '
       {
         log: { loglevel: "warning" },
         inbounds: $inbounds,
         outbounds: $outbounds
       }
+      + (if $routing == null then {} else { routing: $routing } end)
     ')"
   fi
 
@@ -2548,6 +2825,8 @@ usage() {
       --tls-key <path>      设置入站 TLS 私钥文件路径 (keyFile)
       --in-index <num>      指定操作的入站序号，用于 TLS 或原地修改监听/端口 (从 1 开始，默认: 1)
       --out-index <num>     将指定序号的出站切换为默认主出站 (从 1 开始，置顶到第 1 条)
+      --bind <in:out>       将第 <in> 条入站绑定到第 <out> 条出站 (可重复传入多次，如 --bind 1:1 --bind 2:2)
+      --unbind <in>         解除第 <in> 条入站的出站绑定，恢复走默认主出站 (可重复传入多次)
       --direct              快捷模式将主出站切换为直连（已有 direct 出站时优先置顶，避免重复 tag）
       --link <uri>          快捷模式从分享链接解析主出站（单独传入时仅修改出站）
       --fresh               忽略现有 config.json，强制生成全新配置
@@ -2589,6 +2868,8 @@ main() {
   local tls_key=""
   local in_index="1"
   local out_index=""
+  local -a bind_specs=()
+  local -a unbind_indices=()
   local use_direct="false"
   local link=""
   local has_in_proto="false"
@@ -2618,6 +2899,8 @@ main() {
       --tls-key)       require_arg "$1" "${2:-}"; tls_key="$2"; has_tls_args="true"; shift 2 ;;
       --in-index)      require_arg "$1" "${2:-}"; in_index="$2"; shift 2 ;;
       --out-index)     require_arg "$1" "${2:-}"; out_index="$2"; shift 2 ;;
+      --bind)          require_arg "$1" "${2:-}"; bind_specs+=("$2"); shift 2 ;;
+      --unbind)        require_arg "$1" "${2:-}"; unbind_indices+=("$2"); shift 2 ;;
       --direct)        use_direct="true"; has_out_args="true"; shift ;;
       --link)          require_arg "$1" "${2:-}"; link="$2"; has_out_args="true"; shift 2 ;;
       -h|--help)       usage; exit 0 ;;
@@ -2658,8 +2941,13 @@ main() {
     exit 0
   fi
 
+  local has_bind_args="false"
+  if (( ${#bind_specs[@]} > 0 || ${#unbind_indices[@]} > 0 )); then
+    has_bind_args="true"
+  fi
+
   local is_quick_mode="false"
-  if [[ "$has_in_proto" == "true" || "$has_listen_arg" == "true" || "$has_port_arg" == "true" || "$has_tls_args" == "true" || "$has_out_args" == "true" || -n "$out_index" ]]; then
+  if [[ "$has_in_proto" == "true" || "$has_listen_arg" == "true" || "$has_port_arg" == "true" || "$has_tls_args" == "true" || "$has_out_args" == "true" || -n "$out_index" || "$has_bind_args" == "true" ]]; then
     is_quick_mode="true"
   fi
 
@@ -2702,6 +2990,10 @@ main() {
     fi
     if [[ -n "$out_index" && "$has_existing" == "false" ]]; then
       echo "错误：未找到有效的配置文件 ${config_file}，无法通过 --out-index 切换出站。" >&2
+      exit 1
+    fi
+    if [[ "$has_bind_args" == "true" && "$has_existing" == "false" && "$has_in_proto" == "false" && "$has_out_args" == "false" ]]; then
+      echo "错误：未找到有效的配置文件 ${config_file}，无法通过 --bind / --unbind 配置路由绑定。" >&2
       exit 1
     fi
 
@@ -2776,6 +3068,30 @@ main() {
       fi
     fi
 
+    if (( ${#unbind_indices[@]} > 0 )); then
+      local ub_idx
+      for ub_idx in "${unbind_indices[@]}"; do
+        if ! [[ "$ub_idx" =~ ^[1-9][0-9]*$ ]]; then
+          echo "错误：--unbind 参数格式无效: ${ub_idx}（应为正整数入站序号）。" >&2
+          exit 1
+        fi
+        unbind_inbound_routing "$ub_idx"
+      done
+    fi
+
+    if (( ${#bind_specs[@]} > 0 )); then
+      local spec b_in b_out
+      for spec in "${bind_specs[@]}"; do
+        if ! [[ "$spec" =~ ^([1-9][0-9]*):([1-9][0-9]*)$ ]]; then
+          echo "错误：--bind 参数格式无效: ${spec}（应为 <入站序号>:<出站序号>，如 1:2）。" >&2
+          exit 1
+        fi
+        b_in="${BASH_REMATCH[1]}"
+        b_out="${BASH_REMATCH[2]}"
+        bind_inbound_to_outbound "$b_in" "$b_out"
+      done
+    fi
+
     save_config "$config_file" "false"
     show_config_summary "$config_file"
     exit 0
@@ -2809,23 +3125,25 @@ main() {
     if [[ "$has_existing" == "true" ]]; then
       local orig_inbounds="$INBOUNDS_JSON"
       local orig_outbounds="$OUTBOUNDS_JSON"
+      local orig_routing="$ROUTING_JSON"
       show_config_summary "$config_file"
       echo "" >&2
       ui_section "主菜单" "请选择要执行的操作"
       ui_item "1" "只修改入站" "覆盖 / 追加 / 删除 / TLS 路径"
       ui_item "2" "只修改出站" "替换 / 重置 / 追加 / 删除 / 切换主出站"
       ui_item "3" "设置入站 TLS 证书路径" "快捷修改 certificateFile 与 keyFile" "$C_GREEN"
-      ui_item "4" "同时修改入站和出站" "保留 log / routing / dns 等其他字段"
-      ui_item "5" "全新生成配置" "忽略原文件内容，重新引导生成" "$C_YELLOW"
+      ui_item "4" "入站出站绑定 (路由分流)" "为不同入站分别指定使用的出站" "$C_GREEN"
+      ui_item "5" "同时修改入站和出站" "保留 log / routing / dns 等其他字段"
+      ui_item "6" "全新生成配置" "忽略原文件内容，重新引导生成" "$C_YELLOW"
       ui_hr
-      ui_item "6" "Xray 状态监测与服务管理" "查看版本 / 状态 / 端口 / 日志 / 启停重启" "$C_CYAN"
-      ui_item "7" "安装 / 更新 / 卸载 Xray" "执行官方 install-release.sh" "$C_GREEN"
-      ui_item "8" "更新本脚本" "检查并更新脚本到最新版本" "$C_GREEN"
+      ui_item "7" "Xray 状态监测与服务管理" "查看版本 / 状态 / 端口 / 日志 / 启停重启" "$C_CYAN"
+      ui_item "8" "安装 / 更新 / 卸载 Xray" "执行官方 install-release.sh" "$C_GREEN"
+      ui_item "9" "更新本脚本" "检查并更新脚本到最新版本" "$C_GREEN"
       ui_item "0" "退出" "不修改配置直接退出" "$C_DIM"
       echo "" >&2
 
       local action=""
-      if ! action="$(ask "请选择 (0-8)" "3")"; then
+      if ! action="$(ask "请选择 (0-9)" "4")"; then
         break
       fi
       case "$action" in
@@ -2839,23 +3157,27 @@ main() {
           configure_tls_cert_paths_interactive || continue
           ;;
         4)
+          edit_routing_bindings_interactive || continue
+          ;;
+        5)
           edit_existing_inbounds_interactive || continue
           edit_existing_outbounds_interactive || continue
           ;;
-        5)
+        6)
           BASE_CONFIG_JSON=""
+          ROUTING_JSON="null"
           INBOUNDS_JSON="$(build_inbounds_interactive)"
           configure_full_outbounds_interactive
           ;;
-        6)
+        7)
           monitor_xray_interactive "$config_file"
           continue
           ;;
-        7)
+        8)
           manage_xray_install_interactive || true
           continue
           ;;
-        8)
+        9)
           local target_url="${update_url:-${XRAY_GEN_UPDATE_URL:-$DEFAULT_UPDATE_URL}}"
           target_url="$(ask "更新脚本 URL (回车使用默认地址)" "$target_url")"
           if self_update "$target_url" && [[ "$SELF_UPDATED" == "true" ]]; then
@@ -2874,7 +3196,7 @@ main() {
           ;;
       esac
 
-      if [[ "$action" != "5" && "$INBOUNDS_JSON" == "$orig_inbounds" && "$OUTBOUNDS_JSON" == "$orig_outbounds" ]]; then
+      if [[ "$action" != "6" && "$INBOUNDS_JSON" == "$orig_inbounds" && "$OUTBOUNDS_JSON" == "$orig_outbounds" && "$ROUTING_JSON" == "$orig_routing" ]]; then
         echo "配置未发生变化。"
         continue
       fi
@@ -2914,6 +3236,7 @@ main() {
             continue
           fi
           BASE_CONFIG_JSON=""
+          ROUTING_JSON="null"
           INBOUNDS_JSON="$(build_inbounds_interactive)"
           configure_full_outbounds_interactive
           config_file="$(ask "输出文件路径" "$config_file")"
